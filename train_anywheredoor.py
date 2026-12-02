@@ -180,9 +180,9 @@ def train(**kwargs):
         print(f"{'Total':<10}{'Successful':<15}{'ASR':<10}{'Mean Pred':<10}{'Std Pred':<15}{'Mean IoU':<10}{'Std IoU':<10}\n{asr_string}")
         trainer.writer.log(log_info)
 
-        filename = f"{config.attack_type}_generator_{epoch}_{map_results['map_by_iou'][0.5]}_{map_results['map']}_{result['asr']}"
+        filename = f"generator_{config.attack_type}_{epoch}_{map_results['map_by_iou'][0.5]}_{map_results['map']}_{result['asr']}"
         best_path_ = trainer.save(filename=filename)
-        best_path2_ = trainer.save(filename=filename)
+        best_path2_ = atk_model.save(filename=filename)
 
         if epoch == 9:
             trainer.faster_rcnn.scale_lr(config.lr_decay)
