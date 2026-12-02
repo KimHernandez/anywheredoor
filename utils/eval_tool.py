@@ -16,7 +16,7 @@ from utils.transformations import apply_transforms
 from utils.vis_tool import draw_bbox
 
 from utils.config import config
-from utils.backdoor_tool import bbox_label_poisoning, poison_region
+from utils.backdoor_tool import bbox_label_poisoning, poison_image
 
 
 def eval(dataloader, faster_rcnn, test_num):
@@ -36,19 +36,15 @@ def eval(dataloader, faster_rcnn, test_num):
         pred_scores += pred_scores_
         if ii == test_num: break
 
-    result = eval_detection_voc(
-        pred_bboxes, pred_labels, pred_scores,
-        gt_bboxes, gt_labels, gt_difficults,
-        use_07_metric=True)
     result05095 = eval_detection_voc_05095(
         pred_bboxes, pred_labels, pred_scores,
         gt_bboxes, gt_labels, gt_difficults,
         use_07_metric=True)
 
-    return result, result05095
+    return result05095
 
 
-def eval_asr(writer, dataloader, faster_rcnn, test_num):
+def eval_asr(dataloader, faster_rcnn, atk_model, test_num):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     atk_pred_bboxes, atk_pred_scores, atk_pred_labels = [], [], []
     pred_bboxes, pred_labels, pred_scores = [], [], []
@@ -68,19 +64,8 @@ def eval_asr(writer, dataloader, faster_rcnn, test_num):
                                                                        target_class=config.target_class)
 
             # Poison image
-            atk_imgs = imgs.clone()
-            for bbox in modified_bbox:
-                mask_tensor = torch.zeros((imgs.shape[2], imgs.shape[3]), dtype=torch.uint8)
-
-                ymin, xmin, ymax, xmax = [int(x) for x in bbox]
-                mask_tensor[ymin:ymax, xmin:xmax] = 1
-
-                poisoned_region = poison_region(imgs, mask_tensor)
-
-                atk_imgs[:, :, ymin:ymax, xmin:xmax] = poisoned_region
-
-            atk_imgs = clip_image(atk_imgs)
-
+            atk_imgs, *_ = poison_image(imgs, atk_model, modified_bbox)
+            
             sizes = [imgs.shape[2], imgs.shape[3]]
             atk_pred_bboxes_, atk_pred_labels_, atk_pred_scores_ = faster_rcnn.predict(atk_imgs, [sizes])
 
@@ -91,44 +76,12 @@ def eval_asr(writer, dataloader, faster_rcnn, test_num):
 
             if ii == test_num: break
         else:
-            atk_bbox_, atk_label_, modified_bbox = bbox_label_poisoning(bbox=gt_bboxes_,
-                                                                       label_=gt_labels_,
-                                                                       image_size=(imgs.shape[2], imgs.shape[3]),
-                                                                       num_classes=n_fg_class,
-                                                                       attack_type=config.attack_type,
-                                                                       target_class=config.target_class)
-
             # Poison image
-            atk_imgs = imgs.clone()
-            for bbox in modified_bbox:
-                mask_tensor = torch.zeros((imgs.shape[2], imgs.shape[3]), dtype=torch.uint8)
-
-                ymin, xmin, ymax, xmax = [int(x) for x in bbox]
-                mask_tensor[ymin:ymax, xmin:xmax] = 1
-
-                poisoned_region = poison_region(imgs, mask_tensor)
-
-                atk_imgs[:, :, ymin:ymax, xmin:xmax] = poisoned_region
-
-            atk_imgs = clip_image(atk_imgs)
-            
+            atk_imgs, *_ = poison_image(imgs, atk_model)
+                        
             sizes = [sizes[0][0].item(), sizes[1][0].item()]
             atk_pred_bboxes_, atk_pred_labels_, atk_pred_scores_ = faster_rcnn.predict(atk_imgs, [sizes])
             pred_bboxes_, pred_labels_, pred_scores_ = faster_rcnn.predict(imgs_, [sizes])
-
-
-
-            ori_img_ = inverse_normalize(at.tonumpy(imgs[0]))
-            clean_img = draw_bbox(config.dataset, ori_img_, at.tonumpy(gt_bboxes_[0]), at.tonumpy(gt_labels_[0]).reshape(-1), np.zeros(len(gt_bboxes_[0])))
-            writer.img_many("Training Image", {'Clean': clean_img})
-            pred_img = draw_bbox(config.dataset, ori_img_, at.tonumpy(pred_bboxes_[0]), at.tonumpy(pred_labels_[0]).reshape(-1), at.tonumpy(pred_scores_[0]))
-            writer.img_many("Training Image", {'Clean Predicted': pred_img})
-
-            atk_imgs_ = inverse_normalize(at.tonumpy(atk_imgs[0]))
-            pred_img = draw_bbox(config.dataset, atk_imgs_, at.tonumpy(atk_pred_bboxes_[0]), at.tonumpy(atk_pred_labels_[0]).reshape(-1), at.tonumpy(atk_pred_scores_[0]))
-            writer.img_many("Training Image", {'Attack Predicted': pred_img})
-
-
 
             atk_pred_bboxes += atk_pred_bboxes_
             atk_pred_labels += atk_pred_labels_
@@ -178,7 +131,7 @@ def eval_asr_transformations(dataloader, faster_rcnn, test_num):
                 ymin, xmin, ymax, xmax = [int(x) for x in bbox]
                 mask_tensor[ymin:ymax, xmin:xmax] = 1
 
-                poisoned_region = poison_region(imgs, mask_tensor)
+                poisoned_region = poison_image(imgs, mask_tensor)
 
                 atk_imgs[:, :, ymin:ymax, xmin:xmax] = poisoned_region
 
@@ -230,7 +183,7 @@ def eval_asr_transformations(dataloader, faster_rcnn, test_num):
                 ymin, xmin, ymax, xmax = [int(x) for x in bbox]
                 mask_tensor[ymin:ymax, xmin:xmax] = 1
 
-                poisoned_region = poison_region(imgs, mask_tensor)
+                poisoned_region = poison_image(imgs, mask_tensor)
 
                 atk_imgs[:, :, ymin:ymax, xmin:xmax] = poisoned_region
 
@@ -292,6 +245,7 @@ def eval_detection_voc_05095(
     
     # Initialize list to hold AP for each class at each IoU threshold
     aps = defaultdict(list)
+    map_by_iou = {}
 
     for iou in iou_thresholds:
         # Calculate precision and recall at each IoU threshold
@@ -305,13 +259,20 @@ def eval_detection_voc_05095(
         for l, ap_value in enumerate(ap):
             aps[l].append(ap_value)
 
+        # Preserve the aggregate mAP at this individual IoU threshold.
+        map_by_iou[float(iou)] = np.nanmean(ap)
+
     # Compute mean AP across IoU thresholds for each class
     mean_aps = {l: np.nanmean(aps[l]) for l in aps}
 
     # Compute mean of mean APs across all classes
     final_map = np.nanmean(list(mean_aps.values()))
 
-    return {'ap': mean_aps, 'map': final_map}
+    return {
+        'ap': mean_aps,
+        'map': final_map,
+        'map_by_iou': map_by_iou,
+    }
 
 
 def eval_detection_voc(

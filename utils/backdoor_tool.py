@@ -1,6 +1,6 @@
 import torch
 from torchvision import transforms
-import torchvision.transforms.functional as F
+import torch.nn.functional as F
 
 from matplotlib import pyplot as plt
 import numpy as np
@@ -157,27 +157,77 @@ def generate_trigger_image(height, width):
     return img
 
 
-def poison_region(img, mask=None):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def get_modified_image_repeat(image, trigger):
+    # Normalise image to [0,1]
+    min_val = image.min()
+    max_val = image.max()
+    image = (image - min_val) / (max_val - min_val)
 
-    if mask is None:
-        img_crop = img
-    else:
-        img_crop, img_mask_crop, img_bbox = crop_to_mask(img, mask)
+    # Determine how often trigger fits in image
+    h, w = trigger.shape[1], trigger.shape[2]
+    num_H = image.shape[1] // h
+    num_W = image.shape[2] // w
 
-    _, _, h, w = img_crop.shape
-    trigger_image = generate_trigger_image(h, w)
+    # Repeat trigger and pad with zeros
+    repeated_trigger = trigger.repeat(1, num_H, num_W)
+    pad_H = image.shape[1] - repeated_trigger.shape[1]
+    pad_W = image.shape[2] - repeated_trigger.shape[2]
+    padded_trigger = F.pad(repeated_trigger, (0, pad_W, 0, pad_H))
 
-    # Compute FFT of the trigger and source image
-    fft_trigger_mag, _ = compute_fft(trigger_image)
-    fft_img_mag, fft_img_phase = compute_fft(img_crop)
+    image += padded_trigger
 
-    # Linearly combine source image amplitude with trigger amplitude
-    fft_combined_mag = (1 - config.alpha) * fft_img_mag + config.alpha * fft_trigger_mag
+    # Unnormalise image
+    image = image.clamp(0, 1)
+    image = image * (max_val - min_val) + min_val
 
-    # IFFT
-    fft_combined = fft_combined_mag * torch.exp(1j * fft_img_phase)
+    return image, padded_trigger
 
-    poisoned_region = torch.real(torch.fft.ifft2(fft_combined))
 
-    return poisoned_region
+def get_one_hot_feature(class_idx, input_dim):
+    feature = torch.zeros(1, input_dim)
+    part_size = max(1, input_dim // 20)
+    start_idx = class_idx * part_size
+    end_idx = min(input_dim, start_idx + part_size)
+    if end_idx <= start_idx:
+        end_idx = input_dim
+    feature[0, start_idx:end_idx] = 1
+    return feature
+
+
+def poison_image(img, atk_model, modified_bbox=None):
+    if config.attack_type == 'g':
+        atk_img = img.clone()
+
+        victim_feature = torch.zeros(1, config.input_dim)
+        target_feature = get_one_hot_feature(config.target_class, config.input_dim)
+
+        mask_tensor = torch.zeros((img.shape[2], img.shape[3]), dtype=torch.uint8)
+        ymin, xmin, ymax, xmax = [int(x) for x in modified_bbox[0]]
+        mask_tensor[ymin:ymax, xmin:xmax] = 1
+
+        img_crop, *_ = crop_to_mask(img, mask_tensor)
+
+        feature = torch.cat([victim_feature, target_feature], dim=1)
+        trigger = atk_model(feature).squeeze(0)
+        poisoned_region, padded_trigger = get_modified_image_repeat(img_crop[0].clone(), trigger)
+
+        atk_img[:, :, ymin:ymax, xmin:xmax] = poisoned_region
+        atk_img = clip_image(atk_img)
+
+        return atk_img, trigger, padded_trigger
+
+    if config.attack_type == 'd':
+        victim_feature = get_one_hot_feature(config.target_class, config.input_dim)
+        target_feature = torch.zeros(1, config.input_dim)
+    if config.attack_type == 'm':
+        victim_feature = torch.zeros(1, config.input_dim)
+        target_feature = get_one_hot_feature(config.target_class, config.input_dim)
+
+    feature = torch.cat([victim_feature, target_feature], dim=1)
+
+    trigger = atk_model(feature).squeeze(0)
+
+    poisoned_img, padded_trigger = get_modified_image_repeat(img[0].clone(), trigger)
+    atk_img = clip_image(poisoned_img.unsqueeze(0))
+
+    return atk_img, trigger, padded_trigger

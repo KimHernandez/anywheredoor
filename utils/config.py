@@ -12,12 +12,17 @@ class Config:
     max_size = 1000 # image resize
     num_workers = 2
     test_num_workers = 1
-    train_num_samples = 1  # None | int, None for full dataset
-    test_num_samples = 1   # None | int, None for full dataset
+    train_num_samples = None  # None | int, None for full dataset
+    test_num_samples = None   # None | int, None for full dataset
 
-    seed = 42
-    poison_rate = 0.2
-    alpha = 0.1
+    # AnywhereDoor specific
+    poison_rate = 1.0 # default: 0.5
+    epsilon = 0.05
+    mask_size = 30
+    input_dim = 20
+    lr_atk = 0.1
+    beta_1 = 0.5
+    beta_2 = 0.999
 
     # sigma for l1_smooth_loss
     rpn_sigma = 3.
@@ -36,10 +41,10 @@ class Config:
     plot_every = 100  # visualise every N iterations
     plot_image_every = 500
     plot_image = True # visualise image or not
-    log_dir = "runs_fbao" # tensorboard log dir
+    log_dir = "runs_anywheredoor" # tensorboard log dir
 
     # training
-    epoch = 1
+    epoch = 14
     checkpoint_epoch = 0
 
     use_adam = False # Use Adam optimizer
@@ -47,6 +52,7 @@ class Config:
 
     # model
     load_path = "model/fasterrcnn_12211511_0.701052458187_torchvision_pretrain.pth"
+    load_path_atk = None
 
     # Robustness Analysis
     severity_levels = ['light']

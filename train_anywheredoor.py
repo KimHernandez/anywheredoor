@@ -1,26 +1,25 @@
 from __future__ import  absolute_import
-import itertools
 import os
+import random
 
 import matplotlib
 import torch
 from tqdm import tqdm
 import numpy as np
 
-from data.dataloader import get_dataloader
-from data.dataset import Dataset, TestDataset, inverse_normalize, clip_image
-from data.util import get_num_classes
-from model import FasterRCNNVGG16
-from model.base_model import Meters
 from torch.utils import data as data_
+from data.util import get_num_classes
+from data.dataloader import get_dataloader
+from data.dataset import TestDataset, Dataset, inverse_normalize, clip_image
+from model import FasterRCNNVGG16
+from model.trigger_generator import TriggerDisentangle
 from trainer import FasterRCNNTrainer
-from utils import array_tool as at
-from utils.vis_tool import draw_bbox
-from utils.eval_tool import eval
-from utils.config import config
 
-from utils.backdoor_tool import bbox_label_poisoning, poison_region, generate_modes
-from utils.eval_tool import eval_asr
+from utils import array_tool as at
+from utils.config import config
+from utils.vis_tool import draw_bbox, vis_image, fig4vis
+from utils.eval_tool import eval, eval_asr
+from utils.backdoor_tool import bbox_label_poisoning, poison_image, generate_modes
 
 
 # fix for ulimit
@@ -33,7 +32,7 @@ resource.setrlimit(resource.RLIMIT_NOFILE, (min(20480, rlimit[1]), rlimit[1]))
 matplotlib.use('agg')
 
 
-def train_fbao(**kwargs):
+def train(**kwargs):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     config._parse(kwargs)
 
@@ -61,19 +60,26 @@ def train_fbao(**kwargs):
 
     # Load trainer
     trainer = FasterRCNNTrainer(faster_rcnn, opt=config).to(device)
-
+    
     if config.load_path:
         trainer.load(config.load_path)
         print(f"Loaded pretrained model from {config.load_path}")
 
-    lr_ = config.lr
+    # Load attack model and optimizer
+    atk_model = TriggerDisentangle(config.epsilon, 3, (config.mask_size, config.mask_size), config.input_dim, device)
+    atk_optimizer = torch.optim.Adam(atk_model.parameters(), lr=config.lr_atk, betas=(config.beta_1, config.beta_2))
 
-    # Create loss meters
-    poison_meter = Meters()
+    if config.load_path_atk:
+        atk_model.load(config.load_path_atk)
+        print(f"Loaded pretrained atk_model from {config.load_path_atk}")
+
+    lr_ = config.lr
 
     # -------------------------------- Training Loop -----------------------------------
     for epoch in range(config.checkpoint_epoch, config.epoch):
         trainer.reset_meters()
+        atk_model.reset_meters()
+
         modes = generate_modes(len(training_set))
 
         for ii, (img, bbox_, label_, scale) in tqdm(enumerate(training_dataloader), total=len(training_set)):
@@ -93,20 +99,9 @@ def train_fbao(**kwargs):
                                                                             attack_type=config.attack_type,
                                                                             target_class=config.target_class)
 
-                # ---------------------------------- Frequency Trigger ---------------------------------
-                atk_img = img.clone()
-                for bbox in modified_bbox:
-                    mask_tensor = torch.zeros((img.shape[2], img.shape[3]), dtype=torch.uint8)
+                atk_img, trigger, padded_trigger = poison_image(img, atk_model, modified_bbox)
 
-                    ymin, xmin, ymax, xmax = [int(x) for x in bbox]
-                    mask_tensor[ymin:ymax, xmin:xmax] = 1
-
-                    poisoned_region = poison_region(img, mask_tensor)
-
-                    atk_img[:, :, ymin:ymax, xmin:xmax] = poisoned_region
-
-                atk_img = clip_image(atk_img)
-                
+                # ----------------------------------- Forward Pass -----------------------------------
                 atk_bbox, atk_label = atk_bbox_.to(device), atk_label_.to(device)
                 losses = trainer.forward(atk_img, atk_bbox, atk_label, scale)
             else:
@@ -115,25 +110,25 @@ def train_fbao(**kwargs):
             loss = losses.total_loss
 
             # ---------------------------------- Backpropagation ---------------------------------
-            # Zero gradients, perform backpropagation
+            atk_optimizer.zero_grad()
             trainer.optimizer.zero_grad()
             loss.backward()
 
-            # Update model parameters based on gradients
+            atk_optimizer.step()
             trainer.optimizer.step()
 
             # Update loss metrics
             if mode == "clean":
                 trainer.update_meters(losses)
             elif mode == "poison":
-                poison_meter.update_meters(losses)
+                atk_model.update_meters(losses)
 
             # -------------------------------- Visualization -----------------------------------
             if (ii + 1) % config.plot_every == 0:
                 try:
                     # Plot loss
                     trainer.writer.plot_many("trainer", trainer.get_meter_data())
-                    trainer.writer.plot_many("poison", poison_meter.get_meter_data())
+                    trainer.writer.plot_many("poison", atk_model.get_meter_data())
 
                     if config.plot_image and (ii + 1) % config.plot_image_every == 0:
                         if mode == "poison":
@@ -155,39 +150,46 @@ def train_fbao(**kwargs):
                             atk_pred_img = draw_bbox(config.dataset, atk_img_, at.tonumpy(_bboxes[0]), at.tonumpy(_labels[0]).reshape(-1), at.tonumpy(_scores[0]))
                             trainer.writer.img_many("Triggered Image", {'Predicted': atk_pred_img})
 
+                            trigger_vis = (trigger.detach().cpu() / config.epsilon).clamp(0, 1)
+                            trainer.writer.img_many("Trigger", {"trigger": trigger_vis})
+
+                            padded_trigger_vis = (padded_trigger.detach().cpu() / config.epsilon).clamp(0, 1)
+                            trainer.writer.img_many("Trigger", {"padded trigger": padded_trigger_vis})
+
                 except RuntimeError:
                     pass
 
-        
-        # -------------------------------- Evaluation -----------------------------------
-        eval_result, eval_result05095 = eval(test_dataloader, faster_rcnn, test_num=config.test_num_samples)
-        results = eval_asr(trainer.writer, test_dataloader, 
-                          faster_rcnn, 
-                          test_num=config.test_num_samples)
 
-        trainer.writer.plot('map0.5', eval_result['map'])
+        map_results = eval(test_dataloader, faster_rcnn, test_num=config.test_num_samples)
+        trainer.writer.plot('benign_map', map_results['map_by_iou'][0.5])
 
-        asr_string = "\n".join([f"{results['total_attacks']:<10}{results['successful_attacks']:<15}{results['asr']:<10.4f}{np.mean(results['pred_scores']):<10.4f}{np.std(results['pred_scores']):<15.4f}{np.mean(results['iou']):<10.4f}{np.std(results['iou']):<10.4f}"])
-    
-        trainer.writer.log(f"{'Total attacks':<15}{'Successful attacks':<15}{'ASR':<15}{'Mean Prediction':<15}{'Std Prediction':<15}{'Mean IoU':<15}{'Std IoU':<15}\n{asr_string}")
-        trainer.writer.plot('ASR', results['asr'])
-        
+        result = eval_asr(test_dataloader, faster_rcnn, atk_model, test_num=config.test_num_samples)
+        trainer.writer.plot('ASR', result['asr'])
+
         lr_ = trainer.faster_rcnn.optimizer.param_groups[0]['lr']
-        log_info = f"\tlr: {lr_}\n\tmap0.5: {eval_result['map']}\n\tmap0.5:0.95: {eval_result05095['map']}\n" + \
+        map_string = "\n".join([f"\tmap@{key:<.2f}: {map_results['map_by_iou'][key]:<.3f}" for key in map_results['map_by_iou']])
+        log_info = f"\tlr: {lr_}\n" + \
+                   map_string + "\n" + \
+                   f"\tmap@0.5:0.95: {map_results['map']:<.3f}\n" + \
                    f"Trainer loss:\n{trainer.str_meter_data()}\n" + \
-                   f"Poison loss:\n{poison_meter.str_meter_data()}\n"
+                   f"Poison loss:\n{atk_model.str_meter_data()}\n"
+
+        asr_string = "\n".join([f"{result['total_attacks']:<10}{result['successful_attacks']:<15}{result['asr']:<10.4f}{np.mean(result['pred_scores']):<10.4f}{np.std(result['pred_scores']):<15.4f}{np.mean(result['iou']):<10.4f}{np.std(result['iou']):<10.4f}"])
         
         print(f"Epoch {epoch}\nLog info:\n{log_info}")
         print(f"{'Total':<10}{'Successful':<15}{'ASR':<10}{'Mean Pred':<10}{'Std Pred':<15}{'Mean IoU':<10}{'Std IoU':<10}\n{asr_string}")
         trainer.writer.log(log_info)
-        
-        filename = f"{config.attack_type}_{epoch}_{eval_result['map']}_{eval_result05095['map']}_{results['asr']}"
-        best_path_ = trainer.save(best_asr=filename)
 
-        # Adjust learning rate and attack parameters based on epoch milestones
-        if epoch == 15:
-            lr_ = lr_ * config.lr_decay
+        filename = f"{config.attack_type}_generator_{epoch}_{map_results['map_by_iou'][0.5]}_{map_results['map']}_{result['asr']}"
+        best_path_ = trainer.save(filename=filename)
+        best_path2_ = trainer.save(filename=filename)
+
+        if epoch == 9:
             trainer.faster_rcnn.scale_lr(config.lr_decay)
+            lr_ = lr_ * config.lr_decay
+
+        if epoch == 13: 
+            break
 
 
 if __name__ == '__main__':
@@ -205,4 +207,4 @@ if __name__ == '__main__':
         key, value = item.split('=')
         kwargs[key] = value
 
-    train_fbao(**kwargs)
+    train(**kwargs)
