@@ -16,7 +16,7 @@ class Config:
     test_num_samples = None   # None | int, None for full dataset
 
     # AnywhereDoor specific
-    poison_rate = 1.0 # default: 0.5
+    poison_rate = 0.5 # default: 0.5
     epsilon = 0.05
     mask_size = 30
     input_dim = 20
