@@ -102,7 +102,7 @@ def eval_asr(dataloader, faster_rcnn, atk_model, test_num):
     return results
 
 
-def eval_asr_transformations(dataloader, faster_rcnn, test_num):
+def eval_asr_transformations(dataloader, faster_rcnn, atk_model, test_num):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     atk_pred_bboxes, atk_pred_scores, atk_pred_labels = {}, {}, {}
     pred_bboxes, pred_labels, pred_scores = {}, {}, {}
@@ -117,25 +117,14 @@ def eval_asr_transformations(dataloader, faster_rcnn, test_num):
         
         if config.attack_type == 'g':
             atk_bbox_, atk_label_, modified_bbox = bbox_label_poisoning(bbox=gt_bboxes_,
-                                                                        label_=gt_labels_,
-                                                                        image_size=(imgs.shape[2], imgs.shape[3]),
-                                                                        num_classes=n_fg_class,
-                                                                        attack_type=config.attack_type,
-                                                                        target_class=config.target_class)
+                                                                       label_=gt_labels_,
+                                                                       image_size=(imgs.shape[2], imgs.shape[3]),
+                                                                       num_classes=n_fg_class,
+                                                                       attack_type=config.attack_type,
+                                                                       target_class=config.target_class)
 
             # Poison image
-            atk_imgs = imgs.clone()
-            for bbox in modified_bbox:
-                mask_tensor = torch.zeros((imgs.shape[2], imgs.shape[3]), dtype=torch.uint8)
-
-                ymin, xmin, ymax, xmax = [int(x) for x in bbox]
-                mask_tensor[ymin:ymax, xmin:xmax] = 1
-
-                poisoned_region = poison_image(imgs, mask_tensor)
-
-                atk_imgs[:, :, ymin:ymax, xmin:xmax] = poisoned_region
-
-            atk_imgs = clip_image(atk_imgs)
+            atk_imgs, *_ = poison_image(imgs, atk_model, modified_bbox)
 
             # Apply transformations
             # Add gt_difficults_ label for generated bbox
@@ -168,26 +157,8 @@ def eval_asr_transformations(dataloader, faster_rcnn, test_num):
 
             if ii == test_num: break
         else:
-            atk_bbox_, atk_label_, modified_bbox = bbox_label_poisoning(bbox=gt_bboxes_,
-                                                                       label_=gt_labels_,
-                                                                       image_size=(imgs.shape[2], imgs.shape[3]),
-                                                                       num_classes=n_fg_class,
-                                                                       attack_type=config.attack_type,
-                                                                       target_class=config.target_class)
-
             # Poison image
-            atk_imgs = imgs.clone()
-            for bbox in modified_bbox:
-                mask_tensor = torch.zeros((imgs.shape[2], imgs.shape[3]), dtype=torch.uint8)
-
-                ymin, xmin, ymax, xmax = [int(x) for x in bbox]
-                mask_tensor[ymin:ymax, xmin:xmax] = 1
-
-                poisoned_region = poison_image(imgs, mask_tensor)
-
-                atk_imgs[:, :, ymin:ymax, xmin:xmax] = poisoned_region
-
-            atk_imgs = clip_image(atk_imgs)
+            atk_imgs, *_ = poison_image(imgs, atk_model)
 
             # Apply transformations
             transformed_atk_images, transformed_atk_bboxes, _, transformed_atk_sizes, _ = \
