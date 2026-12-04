@@ -1,33 +1,33 @@
 from __future__ import  absolute_import
-import itertools
 import os
-import time
+import random
 
 import matplotlib
 import torch
-import torchvision.transforms.functional as F
 from tqdm import tqdm
+import numpy as np
 
-from data.dataset import Dataset, TestDataset, clip_image, inverse_normalize, preprocess, pytorch_normalize
-from data.dataloader import get_dataloader
-from torch.utils import data as data_
-from data.util import get_num_classes, resize_bbox, rgb_to_ycbcr
-from model import FasterRCNNVGG16, AutoEncoder, UNet
-from trainer import FasterRCNNTrainer
-from utils import array_tool as at
-from utils.config import config
-from utils.vis_tool import Visualizer, fig4vis, normalize, vis_fft_spectrum, vis_image, vis_std, vis_radial_spectrum, vis_radial_spectra, draw_bbox
-from utils.frequency_tool import compute_fft, generate_trigger_magnitude, compute_radial_frequency, generate_uniform_spectral_image, normalize_spectrum, radial_profile_to_mask, generate_trigger_image
-from utils.backdoor_tool import insert_fft_trigger, bbox_label_poisoning, create_mask_from_bbox, crop_to_mask, poison_image, resize_image
 import matplotlib.pyplot as plt
 from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
-import numpy as np
+from torch.utils import data as data_
+from data.util import get_num_classes, resize_bbox
+from data.dataloader import get_dataloader
+from data.dataset import TestDataset, Dataset, inverse_normalize, clip_image, preprocess
+from model import FasterRCNNVGG16
+from model.trigger_generator import TriggerDisentangle
+from trainer import FasterRCNNTrainer
+
+from utils import array_tool as at
+from utils.config import config
+from utils.vis_tool import draw_bbox, vis_image, fig4vis
+from utils.eval_tool import eval, eval_asr
+from utils.backdoor_tool import bbox_label_poisoning, poison_image, generate_modes
+
 
 # fix for ulimit
 # https://github.com/pytorch/pytorch/issues/973#issuecomment-346405667
 import resource
-
 
 rlimit = resource.getrlimit(resource.RLIMIT_NOFILE)
 resource.setrlimit(resource.RLIMIT_NOFILE, (min(20480, rlimit[1]), rlimit[1]))
@@ -35,57 +35,7 @@ resource.setrlimit(resource.RLIMIT_NOFILE, (min(20480, rlimit[1]), rlimit[1]))
 matplotlib.use('agg')
 
 
-def poison_image_learnable(image, trigger, mask=None, spectral_mask_model=None, radii=None):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    radial_mask = None
-
-    if mask is None:
-        img_crop = image
-        trigger_crop = trigger
-    else:
-        img_crop, img_mask_crop, img_bbox = crop_to_mask(image, mask)
-        trigger_crop, trigger_mask_crop, trigger_bbox = crop_to_mask(trigger, mask)
-
-    # Compute FFT of the original image and spatial trigger
-    fft_img_mag, fft_img_phase = compute_fft(img_crop)
-    fft_atk_mag, _ = compute_fft(trigger_crop)
-
-    # [Option 1] Apply learnable spectral mask
-    if config.spectral_mask_type == 'learnable':
-        learned_spectrum = spectral_mask_model()
-        radial_mask = radial_profile_to_mask(radii, learned_spectrum, H=img_crop.shape[2], W=img_crop.shape[3], threshold=None)
-        fft_atk_mag_masked = fft_atk_mag * torch.fft.ifftshift(radial_mask)
-    # [Option 2] Apply 'fixed' spectral mask
-    elif config.spectral_mask_type == 'fixed':
-        radial_mask = generate_trigger_magnitude(device, H=img_crop.shape[2], W=img_crop.shape[3], spectral_slope=0.0)
-
-        fft_atk_mag_masked = fft_atk_mag * radial_mask
-    else:
-        fft_atk_mag_masked = fft_atk_mag
-
-    # Combine trigger magnitude with original image phase
-    # Epsilon determines trigger visibility/strength
-    fft_combined_mag = (1 - config.epsilon) * fft_img_mag + config.epsilon * fft_atk_mag_masked
-    fft_combined = fft_combined_mag * torch.exp(1j * fft_img_phase)
-
-    combined_mag = torch.fft.fftshift(fft_combined_mag, dim=(-2, -1))
-
-    # Reconstruct the trigger in the spatial domain using inverse FFT
-    atk_trigger = torch.real(torch.fft.ifft2(fft_combined))
-
-    if mask is None:
-        atk_trigger_masked = atk_trigger
-        atk_img = clip_image(atk_trigger)
-    else:
-        atk_trigger_masked = atk_trigger * img_mask_crop
-
-        # Apply trigger to image
-        atk_img = insert_fft_trigger(image.clone(), atk_trigger, img_mask_crop, img_bbox, None, feather_px=3)
-        
-    return atk_img, fft_img_mag, fft_img_phase, fft_atk_mag_masked, fft_atk_mag, fft_combined_mag, atk_trigger_masked, atk_trigger, radial_mask
-
-
-def main(type, debug, image_name):
+def main(debug, image_name):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     config._parse(kwargs)
 
@@ -102,18 +52,15 @@ def main(type, debug, image_name):
     print('Faster R-CNN construct completed')
 
     # Load trainer
-    trainer = FasterRCNNTrainer(faster_rcnn,opt=config).to(device)
+    trainer = FasterRCNNTrainer(faster_rcnn, opt=config).to(device)
     
-    if config.load_path is None:
-        raise ValueError("Please specify the path to the pretrained model using load_path=...")
-    
-    trainer.load(config.load_path)
-    print(f"Loaded pretrained model from {config.load_path}")
+    if config.load_path:
+        trainer.load(config.load_path)
+        print(f"Loaded pretrained model from {config.load_path}")
 
-    # Load attack model
-    if config.atk_model == "autoencoder": atk_model = AutoEncoder().to(device)
-    elif config.atk_model == "unet": atk_model = UNet(n_channels=3, n_classes=3).to(device)
-    else: raise Exception("Unknown atk_model")
+    # Load attack model and optimizer
+    atk_model = TriggerDisentangle(config.epsilon, 3, (config.mask_size, config.mask_size), config.input_dim, device)
+    atk_optimizer = torch.optim.Adam(atk_model.parameters(), lr=config.lr_atk, betas=(config.beta_1, config.beta_2))
 
     if config.load_path_atk:
         atk_model.load(config.load_path_atk)
@@ -138,35 +85,16 @@ def main(type, debug, image_name):
 
         # -------------------------------- Backdoor Injection --------------------------------
         # Poison the bounding boxes and labels for the given attack type and target class
-        atk_bbox_, atk_label_, modified_bbox, is_global = bbox_label_poisoning(bbox=bbox_,
+        atk_bbox_, atk_label_, modified_bbox = bbox_label_poisoning(bbox=bbox_,
                                                                             label_=label_,
                                                                             image_size=(img.shape[2], img.shape[3]),
                                                                             num_classes=n_fg_class,
                                                                             attack_type=config.attack_type,
                                                                             target_class=config.target_class)
         
-        # Create a mask based on the modified bounding boxes and whether the attack is global or not
-        mask = create_mask_from_bbox(img, modified_bbox, is_global).to(device)
+        atk_img, trigger, padded_trigger = poison_image(img, atk_model, modified_bbox)
 
-        # Get attack model output (= trigger) and apply mask
-        # Generate spatial trigger
-        spatial_trigger = atk_model(resize_image(img,(700,700)))
-        resized_spatial_trigger = resize_image(spatial_trigger,(img.shape[2],img.shape[3])) 
-        masked_atk_model_out = resized_spatial_trigger * mask
-
-        if type == 'spectral':
-            # ---------------------------------- Frequency Trigger ---------------------------------
-            atk_img, fft_img_mag, fft_img_phase, fft_atk_mag_masked, fft_atk_mag, fft_combined_mag, atk_trigger_masked, atk_trigger = \
-                            poison_image(img, resized_spatial_trigger, mask)
-        elif type == 'learnable':
-            # ---------------------------------- Learnable Frequency Trigger ---------------------------------
-            atk_img, fft_img_mag, fft_img_phase, fft_atk_mag_masked, fft_atk_mag, fft_combined_mag, atk_trigger_masked, atk_trigger, radial_mask = \
-                            poison_image_learnable(img, resized_spatial_trigger, mask)
-        elif type == 'masked':
-            trigger = config.epsilon * masked_atk_model_out
-            atk_img = clip_image(img + trigger)
-
-        result = stealth_metrics(debug=debug, clean_img=img, atk_img=atk_img, masked_out=masked_atk_model_out, mask=mask, writer=trainer.writer)
+        result = stealth_metrics(debug=debug, clean_img=img, atk_img=atk_img, trigger=trigger, padded_trigger=padded_trigger, writer=trainer.writer)
 
         for metric_name, metric_value in result.items():
             metric_values.setdefault(metric_name, []).append(metric_value)
@@ -180,35 +108,16 @@ def main(type, debug, image_name):
 
             # -------------------------------- Backdoor Injection --------------------------------
             # Poison the bounding boxes and labels for the given attack type and target class
-            atk_bbox_, atk_label_, modified_bbox, is_global = bbox_label_poisoning(bbox=bbox_,
+            atk_bbox_, atk_label_, modified_bbox = bbox_label_poisoning(bbox=bbox_,
                                                                                 label_=label_,
                                                                                 image_size=(img.shape[2], img.shape[3]),
                                                                                 num_classes=n_fg_class,
                                                                                 attack_type=config.attack_type,
                                                                                 target_class=config.target_class)
             
-            # Create a mask based on the modified bounding boxes and whether the attack is global or not
-            mask = create_mask_from_bbox(img, modified_bbox, is_global).to(device)
+            atk_img, trigger, padded_trigger = poison_image(img, atk_model, modified_bbox)
 
-            # Get attack model output (= trigger) and apply mask
-            # Generate spatial trigger
-            spatial_trigger = atk_model(resize_image(img,(700,700)))
-            resized_spatial_trigger = resize_image(spatial_trigger,(img.shape[2],img.shape[3])) 
-            masked_atk_model_out = resized_spatial_trigger * mask
-
-            if type == 'spectral':
-                # ---------------------------------- Frequency Trigger ---------------------------------
-                atk_img, fft_img_mag, fft_img_phase, fft_atk_mag_masked, fft_atk_mag, fft_combined_mag, atk_trigger_masked, atk_trigger = \
-                                poison_image(img, resized_spatial_trigger, mask)
-            elif type == 'learnable':
-                # ---------------------------------- Learnable Frequency Trigger ---------------------------------
-                atk_img, fft_img_mag, fft_img_phase, fft_atk_mag_masked, fft_atk_mag, fft_combined_mag, atk_trigger_masked, atk_trigger, radial_mask = \
-                                poison_image_learnable(img, resized_spatial_trigger, mask)
-            elif type == 'masked':
-                trigger = config.epsilon * masked_atk_model_out
-                atk_img = clip_image(img + trigger)
-
-            result = stealth_metrics(debug=debug, clean_img=img, atk_img=atk_img, masked_out=masked_atk_model_out, mask=mask, writer=trainer.writer)
+            result = stealth_metrics(debug=debug, clean_img=img, atk_img=atk_img, trigger=trigger, padded_trigger=padded_trigger, writer=trainer.writer)
 
             for metric_name, metric_value in result.items():
                 metric_values.setdefault(metric_name, []).append(metric_value)
@@ -218,62 +127,43 @@ def main(type, debug, image_name):
         for metric_name, values in metric_values.items()
     }
 
-    print_metrics(average_results['l2_norm'], average_results['psnr'], average_results['ssim'], average_results['l2_norm_crop'], average_results['psnr_crop'], average_results['ssim_crop'])
+    print_metrics(average_results['l2_norm'], average_results['psnr'], average_results['ssim'])
     print(f"Stealth analysis completed. Results saved in {config.log_dir} directory.")
 
 
-def print_metrics(l2_norm, psnr, ssim, l2_norm_crop, psnr_crop, ssim_crop):
+def print_metrics(l2_norm, psnr, ssim):
     print("====================================")
     print("Metrics for the entire image:")
     print(f"L2 norm: {l2_norm}")
     print(f"PSNR: {psnr}")
     print(f"SSIM: {ssim}")
-    print("\n")
-    print("Metrics for the cropped image:")
-    print(f"L2 norm: {l2_norm_crop}")
-    print(f"PSNR: {psnr_crop}")
-    print(f"SSIM: {ssim_crop}")
     print("====================================")
 
 
-def stealth_metrics(debug, clean_img, atk_img, masked_out, mask, writer):
-    type = 'spectral'
-
+def stealth_metrics(debug, clean_img, atk_img, trigger, padded_trigger, writer):
     result = {}
-
-    clean_img_crop = crop_to_mask(clean_img, mask)[0]
-    atk_img_crop = crop_to_mask(atk_img, mask)[0]
 
     # -------------------------------- Start stealth analysis -----------------------------------
     clean_img_ = inverse_normalize(at.tonumpy(clean_img.squeeze(0)))
-    clean_img_crop_ = inverse_normalize(at.tonumpy(clean_img_crop.squeeze(0)))
     atk_img_ = inverse_normalize(at.tonumpy(atk_img.squeeze(0)))
-    atk_img_crop_ = inverse_normalize(at.tonumpy(atk_img_crop.squeeze(0)))
-    masked_out_img = inverse_normalize(at.tonumpy(masked_out.squeeze(0)))
 
     delta = atk_img_ - clean_img_
-    print(delta.min(), delta.max(), delta.mean(), delta.std())
+    # print(delta.min(), delta.max(), delta.mean(), delta.std())
 
     if debug:
         ax = vis_image(clean_img_)
         data = fig4vis(ax)
         writer.img_many(f"Images", {f'clean_image': data})
 
-        ax = vis_image(clean_img_crop_)
-        data = fig4vis(ax)
-        writer.img_many(f"Images", {f'clean_image_crop': data})
-
         ax = vis_image(atk_img_)
         data = fig4vis(ax)
         writer.img_many(f"Images", {f'atk_image': data})
 
-        ax = vis_image(atk_img_crop_)
-        data = fig4vis(ax)
-        writer.img_many(f"Images", {f'atk_image_crop': data})
+        trigger_vis = (trigger.detach().cpu() / config.epsilon).clamp(0, 1)
+        writer.img_many("Trigger", {"trigger": trigger_vis})
 
-        ax = vis_image(masked_out_img, greyscale=False)
-        data = fig4vis(ax)
-        writer.img_many(f"Images", {f'masked_output': data})
+        padded_trigger_vis = (padded_trigger.detach().cpu() / config.epsilon).clamp(0, 1)
+        writer.img_many("Trigger", {"padded trigger": padded_trigger_vis})
 
         residual_cmap = matplotlib.colors.LinearSegmentedColormap.from_list(
             "dark_center_residual",
@@ -323,24 +213,8 @@ def stealth_metrics(debug, clean_img, atk_img, masked_out, mask, writer):
     result['psnr'] = psnr
     result['ssim'] = ssim
 
-    # Compute L2 norm, PSNR, and SSIM for the cropped image
-    delta_crop = atk_img_crop - clean_img_crop
-    relative_diff_crop = delta_crop.flatten(1).norm(p=2, dim=1) / (
-        clean_img_crop.flatten(1).norm(p=2, dim=1) + 1e-8
-    )
-
-    clean_img_crop = np.transpose(clean_img_crop_ / 255.0, (1, 2, 0)).astype(np.float32)
-    atk_img_crop = np.transpose(atk_img_crop_ / 255.0, (1, 2, 0)).astype(np.float32)
-
-    psnr_crop = peak_signal_noise_ratio(clean_img_crop, atk_img_crop, data_range=1.0)
-    ssim_crop = structural_similarity(clean_img_crop, atk_img_crop, channel_axis=-1, data_range=1.0)
-
-    result['l2_norm_crop'] = relative_diff_crop.item()
-    result['psnr_crop'] = psnr_crop
-    result['ssim_crop'] = ssim_crop
-
     if debug:
-        print_metrics(relative_diff.item(), psnr, ssim, relative_diff_crop.item(), psnr_crop, ssim_crop)
+        print_metrics(relative_diff.item(), psnr, ssim)
 
     return result
 
@@ -361,15 +235,14 @@ if __name__ == '__main__':
         kwargs[key] = value
 
     # config
-    type = 'masked' # 'spectral' | 'masked' | 'learnable'
-    debug = True # True | False
+    debug = False # True | False
     # image_name = "001888" #cat
     # image_name = "001911" #airplane in blue sky
     # image_name = "001972" #dog
-    image_name = "000225" #sheep
-    # image_name = None # "XXXX" | None for random image
+    # image_name = "000225" #sheep
+    image_name = None # "XXXX" | None for random image
 
     if debug==False and image_name is not None:
         raise ValueError("If debug is False, please set image_name to None")
 
-    main(type=type, debug=debug, image_name=image_name)
+    main(debug=debug, image_name=image_name)
